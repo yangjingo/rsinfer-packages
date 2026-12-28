@@ -1,0 +1,14 @@
+[unit]
+id = "state.qwen4_aux"
+kind = "state"
+process = ["worker"]
+entry = "state.qwen4_aux.unit:Unit"
+
+[provides]
+services = ["state.qwen4.aux@1"]
+
+[requires]
+services = ["state.gdn.slots@1"]
+
+[reads]
+config = ["batch.max_rows", "spec.algorithm", "spec.num_draft_tokens"]
