@@ -27,7 +27,7 @@ units_root = "units"
 recipe = "recipe.py"
 
 [verify]
-pytest = ["tests/test_config.py"]
+pytest = ["tests/test_config.py", "tests/test_tokenizer.py"]
 
 [adapt]
 design = "DESIGN.md"

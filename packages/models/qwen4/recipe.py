@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 from itertools import accumulate
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from deploy.models.hf import TOKENIZER_FILES, cut, read_config, text_config
@@ -24,6 +26,53 @@ def matches(cfg: dict[str, Any]) -> bool:
 
 def add_arguments(group: argparse._ArgumentGroup) -> None:
     """Qwen4 uses the shared options for the text model and its state."""
+
+
+def tokenizer_source(model: Path, override: Path | None) -> Path:
+    """Official checkpoints nest the fast tokenizer. Exported checkpoints flatten it."""
+    if override is not None and override.resolve() != model:
+        return override.resolve()
+    compat = model / "tokenizer-compat"
+    return compat if (compat / "tokenizer.json").is_file() else model
+
+
+def frontend_tokenizer(model: Path, run: Path, override: Path | None) -> Path:
+    """Keep Qwen4 reasoning boundaries visible through fast skip-special decoding."""
+    source = tokenizer_source(model, override)
+    if source != model and source.resolve() != (model / "tokenizer-compat").resolve():
+        return source
+    if not all((source / name).is_file() for name in ("tokenizer.json", "tokenizer_config.json")):
+        return source
+    backend = json.loads((source / "tokenizer.json").read_bytes())
+    config = json.loads((source / "tokenizer_config.json").read_bytes())
+    markers = {"<think>", "</think>"}
+    added = [t for t in backend.get("added_tokens", []) if t["content"] in markers]
+    if {t["content"] for t in added} != markers or not any(t["special"] for t in added):
+        return source
+
+    # Keep both strings as added tokens with their original IDs. Transformers also
+    # reconstructs special tokens from the companion configuration when loading.
+    for token in [*added, *config.get("added_tokens_decoder", {}).values()]:
+        if token["content"] in markers:
+            token["special"] = False
+    if "additional_special_tokens" in config:
+        config["additional_special_tokens"] = [s for s in config["additional_special_tokens"] if s not in markers]
+
+    files = {name: json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+             for name, data in (("tokenizer.json", backend), ("tokenizer_config.json", config))}
+    template = source / "chat_template.jinja"
+    if template.is_file():
+        files[template.name] = template.read_bytes()
+    # Publish a complete, run-local view and reuse it on restarts. Never write to the checkpoint.
+    key = hashlib.sha256(b"".join(files.values())).hexdigest()[:16]
+    target = run / f"qwen4-tokenizer-{key}"
+    if not target.is_dir():
+        run.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=run) as staging:
+            for name, data in files.items():
+                (Path(staging) / name).write_bytes(data)
+            Path(staging).rename(target)
+    return target
 
 
 def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[str, Any]:
@@ -47,9 +96,7 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     decls = declarations(geometry, args.page_size, args.dtype, kv_dtype, speculative)
     values = {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": args.dtype,
               "model.hf_config": cfg, "state.gdn.conv_dtype": args.dtype, "state.gdn.ssm_dtype": "f32"}
-    compatibility = model / "tokenizer-compat"
-    if args.tokenizer is None and (compatibility / "tokenizer.json").is_file():
-        values["frontend.tokenizer_path"] = str(compatibility)
+    values["frontend.tokenizer_path"] = str(frontend_tokenizer(model, args.run.resolve(), args.tokenizer))
     return values
 
 
@@ -115,14 +162,11 @@ def checkpoint(args: argparse.Namespace) -> int:
     flush()
     (output / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}, indent=2))
     (output / "config.json").write_text(json.dumps(cfg, indent=2))
-    token_path = (args.tokenizer or source).resolve()
-    if args.tokenizer is None and (token_path / "tokenizer-compat").is_dir():
-        for name in TOKENIZER_FILES:
-            candidate = token_path / "tokenizer-compat" / name
-            if candidate.is_file():
-                shutil.copyfile(candidate, output / name)
+    token_path = tokenizer_source(source, args.tokenizer)
     for name in TOKENIZER_FILES:
         candidate = token_path / name
-        if candidate.is_file() and token_path != output and not (output / name).exists():
+        if not candidate.is_file() and token_path == source / "tokenizer-compat":
+            candidate = source / name
+        if candidate.is_file() and candidate.parent != output and not (output / name).exists():
             shutil.copyfile(candidate, output / name)
     return 0
